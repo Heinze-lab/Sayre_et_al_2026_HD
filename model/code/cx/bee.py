@@ -13,8 +13,10 @@ ROIS = ["PB", "EB"]
 COLUMNS_BY_ROI = {
     "EB": ["c1R", "c1L", "c2R", "c2L", "c3R", "c3L", "c4R", "c4L", "c5R", "c5L", "c6R", "c6L", "c7R", "c7L", "c8R", "c8L", "c9R", "c9L"],
     "PB": [
-        "R10R", "R10L", "R9R", "R9L", "R8R", "R8L", "R7R", "R7L", "R6R", "R6L", "R5R", "R5L", "R4R", "R4L", "R3R", "R3L", "R2R", "R2L", "R1R", "R1L",
-        "L1R", "L1L", "L2R", "L2L", "L3R", "L3L", "L4R", "L4L", "L5R", "L5L", "L6R", "L6L", "L7R", "L7L", "L8R", "L8L", "L9R", "L9L", "L10R", "L10L",
+        "R10R", "R10L",
+        "R9R", "R9L", "R8R", "R8L", "R7R", "R7L", "R6R", "R6L", "R5R", "R5L", "R4R", "R4L", "R3R", "R3L", "R2R", "R2L", "R1R", "R1L",
+        "L1R", "L1L", "L2R", "L2L", "L3R", "L3L", "L4R", "L4L", "L5R", "L5L", "L6R", "L6L", "L7R", "L7L", "L8R", "L8L", "L9R", "L9L",
+        "L10R", "L10L",
     ],
 }
 
@@ -143,6 +145,8 @@ for index, cell_type, subtype, output_columns in CELLS.rows():
             PROJECTIONS["PB"][cell_type] = {}
         #out = output_columns
         out = set([c + "R" for c in output_columns]) | set([c + "L" for c in output_columns])
+        out = { c for c in out if c in COLUMNS }
+        #print(out)
         #if cell_type == "EPG":
         PROJECTIONS["PB"][cell_type][subtype] = list(out) #list(set(output_columns) - {"R9", "L9"})
 
