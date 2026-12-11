@@ -519,6 +519,217 @@ class Extrapolator:
         return connectome
 
 
+# ---------------------------------------------------------------------------
+# Fitted structure: arborization kernels and scales, decoupled from theta
+# ---------------------------------------------------------------------------
+#
+# An `Extrapolator` + `theta` pair is tied to the cell table, projections and kernel
+# settings it was built with. A `Structure` holds the result of the fit (one input and
+# one output kernel per ROI and cell type, plus one scale per ROI and pre/post type pair)
+# as plain tables, so that it can be saved, loaded and applied to a different projectome
+# (other columns, other subtypes, other cell counts) to build hybrid models.
+
+STRUCTURE_FORMAT_VERSION = 2
+
+
+class FixedKernelParameters:
+    """Drop-in for `KernelParameters` holding a fixed, tabulated kernel (no free parameters)."""
+
+    def __init__(self, kernel: Kernel):
+        self.kernel = kernel
+        self.indices = []
+        self.size = kernel.size
+
+    @classmethod
+    def from_table(cls, offsets, values) -> "FixedKernelParameters":
+        offsets = np.asarray(offsets, dtype=int)
+        values = np.asarray(values, dtype=float)
+        if offsets.shape != values.shape:
+            raise ValueError("kernel offsets and values must have the same length")
+        if len(np.unique(offsets)) != len(offsets):
+            raise ValueError("kernel offsets must be unique")
+        # Store as a dense, non-symmetric kernel centred on offset 0; unlisted offsets are 0.
+        half = int(np.max(np.abs(offsets))) if len(offsets) else 0
+        dense = np.zeros(2 * half + 1)
+        dense[offsets + half] = values
+        return cls(Kernel(dense, symmetric=False, size=len(dense)))
+
+    @classmethod
+    def zero(cls) -> "FixedKernelParameters":
+        return cls(Kernel(np.zeros(1), symmetric=False, size=1))
+
+    def allocate_indices(self, next_index):
+        return next_index
+
+    def extract(self, theta):
+        return self.kernel
+
+    def extract_with_map(self, theta_tail, index_base=0):
+        return self.kernel, self.kernel.global_map
+
+
+def _kernel_table(kernel: Kernel) -> dict:
+    """Tabulate every offset at which `kernel` can be non-zero (unnormalized)."""
+    half = len(kernel.kernel) if kernel.symmetric else len(kernel.kernel) // 2
+    offsets = list(range(-half, half + 1))
+    return {"offsets": offsets, "values": [float(kernel.sample(d)) for d in offsets]}
+
+
+class Structure:
+    """Fitted arborization kernels and connection scales.
+
+    kernels[roi][cell_type] = {"output": Kernel, "input": Kernel}
+    scales[roi][pre_type][post_type] = float
+    """
+
+    def __init__(self, kernels: dict, scales: dict, metadata: dict | None = None):
+        self.kernels = kernels
+        self.scales = scales
+        self.metadata = dict(metadata or {})
+
+    # -- construction / IO ---------------------------------------------------
+
+    @classmethod
+    def from_extrapolator(cls, extrapolator: "Extrapolator", theta: np.ndarray) -> "Structure":
+        """Capture the fitted kernels and scales of `extrapolator` at `theta`, unnormalized."""
+        kernels, scales = {}, {}
+        types = extrapolator.types.select("type", "type_index").rows()
+        for r, roi in enumerate(extrapolator.rois):
+            kernels[roi] = {}
+            for cell_type in extrapolator.projections.get(roi, {}):
+                if cell_type not in extrapolator.kernel_parameters_by_roi[roi]:
+                    continue
+                output_kernel, input_kernel = extrapolator.extract_kernels(theta, roi, cell_type)
+                kernels[roi][cell_type] = {"output": output_kernel, "input": input_kernel}
+            scales[roi] = {
+                pre: {post: float(extrapolator.extract_scale(theta, r, ti, tj)) for post, tj in types}
+                for pre, ti in types
+            }
+        return cls(kernels, scales, {"closed_eb": bool(extrapolator.closed_eb)})
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Structure":
+        kernels = {}
+        for roi, by_type in data["kernels"].items():
+            kernels[roi] = {}
+            for cell_type, kernel_pair in by_type.items():
+                kernels[roi][cell_type] = {
+                    side: FixedKernelParameters.from_table(table["offsets"], table["values"]).kernel
+                    for side, table in kernel_pair.items()
+                }
+        scales = {
+            roi: {pre: {post: float(v) for post, v in posts.items()} for pre, posts in pres.items()}
+            for roi, pres in data["scales"].items()
+        }
+        metadata = {k: v for k, v in data.items() if k not in ("kernels", "scales")}
+        return cls(kernels, scales, metadata)
+
+    @classmethod
+    def load(cls, path) -> "Structure":
+        import json
+        with open(path) as f:
+            return cls.from_dict(json.load(f))
+
+    def to_dict(self) -> dict:
+        return {
+            "version": STRUCTURE_FORMAT_VERSION,
+            "normalized": False,
+            **{k: v for k, v in self.metadata.items() if k not in ("version", "normalized")},
+            "kernels": {
+                roi: {t: {side: _kernel_table(k) for side, k in pair.items()} for t, pair in by_type.items()}
+                for roi, by_type in self.kernels.items()
+            },
+            "scales": self.scales,
+        }
+
+    def save(self, path):
+        import json
+        with open(path, "w") as f:
+            json.dump(self.to_dict(), f, indent=2)
+
+    @property
+    def is_normalized(self) -> bool:
+        """True for files written by the original notebook export (kernels divided by their max)."""
+        return bool(self.metadata.get("normalized", "version" not in self.metadata))
+
+    # -- application -----------------------------------------------------------
+
+    def extrapolator(
+        self,
+        cells: pl.DataFrame,
+        columns_by_roi: dict,
+        projections: dict,
+        rois: list[str] | None = None,
+        closed_eb: bool | None = None,
+        missing_scale: float = 0.0,
+    ) -> tuple["Extrapolator", np.ndarray, list[str]]:
+        """Build an `Extrapolator` and matching `theta` that apply this structure to a projectome.
+
+        `cells` needs columns "index", "type" and "subtype" (one row per cell). Cell types or
+        type pairs without a kernel / scale in this structure contribute nothing (scale
+        `missing_scale`); every such gap is reported in the returned list of warnings.
+        """
+        warnings_: list[str] = []
+        if rois is None:
+            rois = [roi for roi in projections if roi in self.kernels and roi in columns_by_roi]
+            for roi in projections:
+                if roi not in rois:
+                    reason = "no kernels in structure" if roi not in self.kernels else "no columns in projectome"
+                    warnings_.append(f"skipping ROI {roi}: {reason}")
+        for roi in rois:
+            for source, name in ((projections, "projections"), (columns_by_roi, "columns"), (self.kernels, "structure kernels")):
+                if roi not in source:
+                    raise ValueError(f"ROI {roi!r} missing from {name}")
+
+        cell_types = cells["type"].unique(maintain_order=True).to_list()
+        kernel_parameters_by_roi = {}
+        for roi in rois:
+            kernel_parameters_by_roi[roi] = {}
+            for cell_type in cell_types:
+                pair = self.kernels[roi].get(cell_type)
+                if pair is None:
+                    if cell_type in projections[roi] and projections[roi][cell_type]:
+                        warnings_.append(f"{roi}: no kernels for {cell_type}; it gets no synapses in this ROI")
+                    zero = FixedKernelParameters.zero()
+                    kernel_parameters_by_roi[roi][cell_type] = {"output": zero, "input": zero}
+                else:
+                    kernel_parameters_by_roi[roi][cell_type] = {
+                        side: FixedKernelParameters(pair[side]) for side in ("output", "input")
+                    }
+
+        if closed_eb is None:
+            closed_eb = bool(self.metadata.get("closed_eb", False))
+        extrapolator = Extrapolator(
+            rois, cells, columns_by_roi, projections, kernel_parameters_by_roi,
+            kernel_parameter_count=0, closed_eb=closed_eb,
+        )
+
+        theta = np.zeros(extrapolator.theta_len())
+        for r, roi in enumerate(rois):
+            roi_scales = self.scales.get(roi, {})
+            for pre, ti in extrapolator.types.select("type", "type_index").rows():
+                for post, tj in extrapolator.types.select("type", "type_index").rows():
+                    value = roi_scales.get(pre, {}).get(post)
+                    if value is None:
+                        warnings_.append(f"{roi}: no scale for {pre} -> {post}; using {missing_scale}")
+                        value = missing_scale
+                    theta[r * extrapolator.N * extrapolator.N + ti * extrapolator.N + tj] = value
+
+        return extrapolator, theta, warnings_
+
+
+def expand_grouped(extrapolator: "Extrapolator", W_grouped: np.ndarray) -> np.ndarray:
+    """Expand an (R, G, G) grouped matrix to (R, C, C) per-cell, without autapses."""
+    n_cells = len(extrapolator.cells)
+    W = np.zeros((W_grouped.shape[0], n_cells, n_cells))
+    for gi, ii in enumerate(extrapolator.grouped["indices"]):
+        for gj, jj in enumerate(extrapolator.grouped["indices"]):
+            W[:, np.asarray(ii)[:, None], np.asarray(jj)[None, :]] = W_grouped[:, gi, gj][:, None, None]
+    diag = np.arange(n_cells)
+    W[:, diag, diag] = 0.0
+    return W
+
+
 if __name__ == "__main__":
     def test_kernel(params: KernelParameters, parameters, expected):
         assert params.allocate_indices(0) == len(parameters)
