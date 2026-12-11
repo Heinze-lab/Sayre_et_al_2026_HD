@@ -647,6 +647,36 @@ class Structure:
         with open(path, "w") as f:
             json.dump(self.to_dict(), f, indent=2)
 
+    def with_scales_from(self, other: "Structure") -> tuple["Structure", dict]:
+        """This structure's kernels with `other`'s scales, matched to this structure's input kernels.
+
+        Where a postsynaptic input kernel lies below the presynaptic output kernels (the fitted Delta7
+        input kernel), min(output, input) = input, so a fit only determines scale x input-kernel peak,
+        not either alone. Each scale into a post type is therefore multiplied by
+        (other's input-kernel peak) / (this structure's input-kernel peak), which keeps that product
+        from `other`. Columnar kernels peak at 1 in every fit, so their scales are copied unchanged.
+
+        Returns the new structure and the factors that differ from 1, keyed by (roi, post_type).
+        """
+        factors = {}
+        scales = {}
+        for roi, pres in other.scales.items():
+            scales[roi] = {}
+            for pre, posts in pres.items():
+                scales[roi][pre] = {}
+                for post, value in posts.items():
+                    if (roi, post) not in factors:
+                        own = self.kernels.get(roi, {}).get(post)
+                        theirs = other.kernels.get(roi, {}).get(post)
+                        factors[(roi, post)] = 1.0
+                        if own is not None and theirs is not None:
+                            own_peak, their_peak = own["input"].kernel.max(), theirs["input"].kernel.max()
+                            if own_peak > 0 and their_peak > 0:
+                                factors[(roi, post)] = float(their_peak / own_peak)
+                    scales[roi][pre][post] = value * factors[(roi, post)]
+        changed = {key: f for key, f in factors.items() if f != 1.0}
+        return Structure(self.kernels, scales, self.metadata), changed
+
     @property
     def is_normalized(self) -> bool:
         """True for files written by the original notebook export (kernels divided by their max)."""

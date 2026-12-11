@@ -88,20 +88,31 @@ def main(argv=None):
     eb.add_argument("--closed-eb", dest="closed_eb", action="store_true", default=None, help="treat EB columns as a ring")
     eb.add_argument("--open-eb", dest="closed_eb", action="store_false", help="treat EB columns as a line (bee fit)")
     p.add_argument("--groups-out", type=Path, help="write group order as CSV (index,type,subtype,count), as read by cx.model.Model")
+    p.add_argument("--scales-from", type=Path, metavar="STRUCTURE", help="take the scales from this structure file "
+                   "(kernels still come from `structure`), e.g. for hybrids of one fit's kernels and another's scales. "
+                   "Scales into a type are multiplied by the ratio of its input-kernel peaks (scales file / structure), "
+                   "since a fit only determines scale x peak; this changes only non-columnar kernels (Delta7 input)")
     p.add_argument("--allow-normalized", action="store_true", help="accept a structure file whose kernels were normalized to max 1 (old notebook export)")
     args = p.parse_args(argv)
 
     projectome = json.loads(args.projectome.read_text())
     columns_by_roi, projections = projectome["columns"], projectome["projections"]
     structure = Structure.load(args.structure)
+    sources = [(args.structure, structure)]
+    peak_factors = {}
+    if args.scales_from:
+        scales_structure = Structure.load(args.scales_from)
+        structure, peak_factors = structure.with_scales_from(scales_structure)
+        sources.append((args.scales_from, scales_structure))
 
-    if structure.is_normalized:
-        msg = (f"{args.structure} was written with every kernel divided by its maximum, which changes "
-               "results wherever a kernel's maximum is not 1 (e.g. fitted Delta7 input kernels). "
-               "Re-export it with Structure.from_extrapolator(...).save(...)")
-        if not args.allow_normalized:
-            sys.exit(f"error: {msg}, or pass --allow-normalized to use it anyway.")
-        print(f"warning: {msg}.", file=sys.stderr)
+    for path, s in sources:
+        if s.is_normalized:
+            msg = (f"{path} was written with every kernel divided by its maximum, which changes "
+                   "results wherever a kernel's maximum is not 1 (e.g. fitted Delta7 input kernels). "
+                   "Re-export it with Structure.from_extrapolator(...).save(...)")
+            if not args.allow_normalized:
+                sys.exit(f"error: {msg}, or pass --allow-normalized to use it anyway.")
+            print(f"warning: {msg}.", file=sys.stderr)
 
     cells, counts_known = load_cells(args.cells, projections)
     if args.per_cell and not counts_known:
@@ -141,6 +152,9 @@ def main(argv=None):
         args.groups_out.parent.mkdir(parents=True, exist_ok=True)
         groups.write_csv(args.groups_out)
 
+    for (roi, post), f in sorted(peak_factors.items()):
+        print(f"note: scales into {post} in {roi} multiplied by {f:.4g} (ratio of input-kernel peaks, "
+              f"{args.scales_from.name} / {args.structure.name})", file=sys.stderr)
     for w in dict.fromkeys(warnings):
         print(f"warning: {w}", file=sys.stderr)
     axis = "cell" if args.per_cell else "group"
