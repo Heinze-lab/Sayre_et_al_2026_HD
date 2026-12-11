@@ -12,7 +12,7 @@ perform a reproducible run on the provided data locally, use
 
     uv run bash run.sh
 
-Dependency installation takes less than a minute, and a full run around 30 minutes.
+Dependency installation takes less than a minute, and a full run around 30 minutes (extrapolation about a minute).
 Output artifacts will be placed in `../results`.
 
 Alternatively, create a virtual environment using
@@ -48,8 +48,19 @@ regions as 'arborization kernels', i.e. the density of synapses as a function of
 center of a cell type's projection. The connection strength between two cell types is then
 computed based on the overlap of the cell types' arborization kernels. These arborization kernels are
 constructed by least-squares optimization where the residuals are based on how closely they reconstruct
-the ROI data. See notebooks `extrapolate-bee.ipynb` and `extrapolate-fly.ipynb` (for validation).
-For a more detailed explanation, see the methods section of the manuscript.
+the ROI data. For a more detailed explanation, see the methods section of the manuscript.
+
+`fit_bee.py` and `fit_fly.py` (fly for validation against the hemibrain) fit the model to the ROI sample and write
+`../results/{bee,fly}-structure.json` (fitted kernels and scales), `../results/{bee,fly}-projectome.json`
+(columns and projections) and the extrapolated connectomes in `../results/data/connectome`. Options: `--seed`,
+`--init` (start from a saved parameter vector), `--restarts` (extra random starts, best kept).
+
+`extrapolate.py` applies a structure to a projectome, which need not come from the same species (hybrid models):
+
+    python extrapolate.py ../results/bee-projectome.json ../results/bee-structure.json -o out.npy \
+        --cells ../data/connectome/bee-cells.parquet --inhibitory Delta7
+
+The notebooks `extrapolate-bee.ipynb` and `extrapolate-fly.ipynb` contain the same steps with intermediate plots.
 
 
 ## Parameter tuning
