@@ -81,7 +81,9 @@ def main(argv=None):
     p.add_argument("--per-cell", action="store_true", help="output (ROI, cell, cell) instead of (ROI, group, group)")
     p.add_argument("--inhibitory", nargs="*", default=[], metavar="TYPE", help="negate outgoing weights of these cell types (e.g. Delta7)")
     p.add_argument("--rois", nargs="+", help="ROIs to include, in output order (default: projectome order, where the structure has kernels)")
-    p.add_argument("--exclude-columns", nargs="+", default=[], metavar="COL", help="columns to leave out (e.g. to extrapolate outside a sample)")
+    cols = p.add_mutually_exclusive_group()
+    cols.add_argument("--columns", nargs="+", metavar="COL", help="only use these columns (e.g. to extrapolate within a sample)")
+    cols.add_argument("--exclude-columns", nargs="+", default=[], metavar="COL", help="columns to leave out (e.g. to extrapolate outside a sample)")
     eb = p.add_mutually_exclusive_group()
     eb.add_argument("--closed-eb", dest="closed_eb", action="store_true", default=None, help="treat EB columns as a ring")
     eb.add_argument("--open-eb", dest="closed_eb", action="store_false", help="treat EB columns as a line (bee fit)")
@@ -105,8 +107,9 @@ def main(argv=None):
     if args.per_cell and not counts_known:
         sys.exit("error: --per-cell needs --cells")
 
-    excluded = set(args.exclude_columns)
-    unknown = excluded - {c for cols in columns_by_roi.values() for c in cols}
+    all_columns = {c for cols in columns_by_roi.values() for c in cols}
+    excluded = set(args.exclude_columns) if args.columns is None else all_columns - set(args.columns)
+    unknown = (set(args.exclude_columns) | set(args.columns or [])) - all_columns
     if unknown:
         sys.exit(f"error: unknown column(s) {sorted(unknown)}")
 
