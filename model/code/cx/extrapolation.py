@@ -92,7 +92,7 @@ class Kernel:
 def build_kernel_parameters(start_index, cells, columnar_kernel_size = 7, delta7_kernel_size = 31, symmetric_epgs = False, epg_width = 3, symmetric_delta7 = True):
     parameters = {}
     next_index = start_index
-    for cell_type in cells["type"].unique():
+    for cell_type in cells["type"].unique(maintain_order = True):
         if cell_type == "Delta7":
             input_kernel = KernelParameters(delta7_kernel_size, columnar = False, symmetric = True)
             output_kernel = KernelParameters(columnar_kernel_size, columnar = True, symmetric = symmetric_delta7)
